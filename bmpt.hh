@@ -336,74 +336,32 @@ public:
     }
     size_t prev(size_t idx)
     {
-        // overflow check
-        if (idx == 0)
-            return -1;
-        //premature optimization is the root of all evil
-        if (test(idx-1))
-            return idx-1;
-        // up and then left/down to next set bit in tree_map
-        size_t idx_step = 1;
-        size_t cur_level = tree_levels_;
-        size_t steps = 0;
-        //while there are no set bits to the right of idx in current chunk - go up one level
-        bool need_to_go_up = false;
-        do
-        {
-            --cur_level;
-            steps = 0;
-            // check if need to go up. First remainder of current ULL then the rest. 
-            const size_t cur_qword = (tree_map[cur_level][idx / QWORD_BITS]) & ((idx % QWORD_BITS) == 0 ? 0ULL : (((size_t) (-1)) >> (64ULL - idx % QWORD_BITS )));
-            if (!cur_qword) 
-            {
-                need_to_go_up = true;
-                const size_t num_ulls = 7 - (CHUNK_SIZE - idx % CHUNK_SIZE)/QWORD_BITS;
-                for (size_t i = 0; i < num_ulls; ++i) 
-                {
-                     ++steps;
-                    if ((tree_map[cur_level][idx / QWORD_BITS - i - 1])) 
-                    {
-                        need_to_go_up = false;
-                        break;
-                    }
-                }
-            }
-            else
-                need_to_go_up = false;
+        constexpr size_t none = size_t(-1);
+        if (!idx || idx > capacity_) return none;
 
-            if(!need_to_go_up || !cur_level)
-                break;
-            idx /= CHUNK_SIZE;
-            idx_step *= CHUNK_SIZE;
-        }
-        while(true);
-        if (!cur_level && need_to_go_up)
-            return -1; // nothing ahead
-        //select next bit set after idx
-        const size_t cur_qword = (tree_map[cur_level][idx / QWORD_BITS + steps]) & (!steps ? ((((size_t) (-1)) >> (64ULL - (idx % QWORD_BITS + 1)))) : (size_t)-1 );
-        idx += std::countl_zero(cur_qword) - idx % QWORD_BITS - QWORD_BITS*steps;
-        // go down to lowest level
-        while(cur_level != tree_levels_ - 1)
-        {
-            ++cur_level;
-            idx *= CHUNK_SIZE;
-            idx_step /= CHUNK_SIZE;
-            // select first bit set in chunk
-            steps = 0;
-            const size_t cur_qword = (tree_map[cur_level][idx / QWORD_BITS]);
-            if (!cur_qword) 
-            {
-                const size_t num_ulls = 7;
-                for (size_t i = 0; i < num_ulls; ++i) 
-                {
-                     ++steps;
-                    if ((tree_map[cur_level][idx / QWORD_BITS + i + 1])) 
-                        break;
-                }
+        // Find the last set bit at or before pos in this chunk.
+        auto last = [&](size_t level, size_t pos) -> size_t {
+            size_t w = pos / QWORD_BITS;
+            size_t bits = tree_map[level][w] &
+                          (none >> (QWORD_BITS - 1 - pos % QWORD_BITS));
+            while (!bits) {
+                if (w % CHUNK_SIZE_QWORDS == 0) return none;
+                bits = tree_map[level][--w];
             }
-            idx += std::countl_zero(cur_qword) - idx % QWORD_BITS - QWORD_BITS*steps;
+            return w * QWORD_BITS + std::bit_width(bits) - 1;
+        };
+
+        size_t level = tree_levels_ - 1;
+        size_t pos = idx - 1;
+        size_t hit = last(level, pos);
+        while (hit == none) {
+            if (!level || pos < CHUNK_SIZE) return none;
+            pos = pos / CHUNK_SIZE - 1;
+            hit = last(--level, pos);
         }
-        return idx;
+        while (level + 1 < tree_levels_)
+            hit = last(++level, hit * CHUNK_SIZE + CHUNK_SIZE - 1);
+        return hit;
     }
     T &get_next(size_t &idx)
     {
@@ -697,74 +655,32 @@ public:
     }
     size_t prev(size_t idx)
     {
-        // overflow check
-        if (idx == 0)
-            return -1;
-        //premature optimization is the root of all evil
-        if (test(idx-1))
-            return idx-1;
-        // up and then left/down to next set bit in tree_map
-        size_t idx_step = 1;
-        size_t cur_level = tree_levels_;
-        size_t steps = 0;
-        //while there are no set bits to the right of idx in current chunk - go up one level
-        bool need_to_go_up = false;
-        do
-        {
-            --cur_level;
-            steps = 0;
-            // check if need to go up. First remainder of current ULL then the rest. 
-            const size_t cur_qword = (tree_map[cur_level][idx / QWORD_BITS]) & ((idx % QWORD_BITS) == 0 ? 0ULL : (((size_t) (-1)) >> (64ULL - idx % QWORD_BITS )));
-            if (!cur_qword) 
-            {
-                need_to_go_up = true;
-                const size_t num_ulls = 7 - (CHUNK_SIZE - idx % CHUNK_SIZE)/QWORD_BITS;
-                for (size_t i = 0; i < num_ulls; ++i) 
-                {
-                     ++steps;
-                    if ((tree_map[cur_level][idx / QWORD_BITS - i - 1])) 
-                    {
-                        need_to_go_up = false;
-                        break;
-                    }
-                }
-            }
-            else
-                need_to_go_up = false;
+        constexpr size_t none = size_t(-1);
+        if (!idx || idx > capacity_) return none;
 
-            if(!need_to_go_up || !cur_level)
-                break;
-            idx /= CHUNK_SIZE;
-            idx_step *= CHUNK_SIZE;
-        }
-        while(true);
-        if (!cur_level && need_to_go_up)
-            return -1; // nothing ahead
-        //select next bit set after idx
-        const size_t cur_qword = (tree_map[cur_level][idx / QWORD_BITS + steps]) & (!steps ? ((((size_t) (-1)) >> (64ULL - (idx % QWORD_BITS + 1)))) : (size_t)-1 );
-        idx += std::countl_zero(cur_qword) - idx % QWORD_BITS - QWORD_BITS*steps;
-        // go down to lowest level
-        while(cur_level != tree_levels_ - 1)
-        {
-            ++cur_level;
-            idx *= CHUNK_SIZE;
-            idx_step /= CHUNK_SIZE;
-            // select first bit set in chunk
-            steps = 0;
-            const size_t cur_qword = (tree_map[cur_level][idx / QWORD_BITS]);
-            if (!cur_qword) 
-            {
-                const size_t num_ulls = 7;
-                for (size_t i = 0; i < num_ulls; ++i) 
-                {
-                     ++steps;
-                    if ((tree_map[cur_level][idx / QWORD_BITS + i + 1])) 
-                        break;
-                }
+        // Find the last set bit at or before pos in this chunk.
+        auto last = [&](size_t level, size_t pos) -> size_t {
+            size_t w = pos / QWORD_BITS;
+            size_t bits = tree_map[level][w] &
+                          (none >> (QWORD_BITS - 1 - pos % QWORD_BITS));
+            while (!bits) {
+                if (w % CHUNK_SIZE_QWORDS == 0) return none;
+                bits = tree_map[level][--w];
             }
-            idx += std::countl_zero(cur_qword) - idx % QWORD_BITS - QWORD_BITS*steps;
+            return w * QWORD_BITS + std::bit_width(bits) - 1;
+        };
+
+        size_t level = tree_levels_ - 1;
+        size_t pos = idx - 1;
+        size_t hit = last(level, pos);
+        while (hit == none) {
+            if (!level || pos < CHUNK_SIZE) return none;
+            pos = pos / CHUNK_SIZE - 1;
+            hit = last(--level, pos);
         }
-        return idx;
+        while (level + 1 < tree_levels_)
+            hit = last(++level, hit * CHUNK_SIZE + CHUNK_SIZE - 1);
+        return hit;
     }
     void clear()
     {
