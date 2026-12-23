@@ -100,7 +100,7 @@ public:
         MyBucket& bucket = storage[bucket_idx];
         if (bucket.digest.size() == bucket.slots.size()) 
         {
-            if (bucket.digest.size() == 256)
+            if (bucket.digest.size() == MAGIC_MAX)
                 abort(); // rehash
             bucket.slots.emplace_back(bucket.slots.size());
             bucket.elements.emplace_back(key, value);
