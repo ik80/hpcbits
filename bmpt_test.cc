@@ -91,6 +91,9 @@ void fuzz(size_t capacity, size_t span, size_t ops)
         const size_t next = upper == model.end() ? Map::npos : upper->first;
         CHECK(map.next(idx) == next && set.next(idx) == next);
         const auto lower = model.lower_bound(idx);
+        const auto map_lower = map.lower_bound(idx);
+        CHECK(lower == model.end() ? map_lower == map.end() : map_lower->first == lower->first && map_lower->second == lower->second);
+        CHECK(*set.lower_bound(idx) == (lower == model.end() ? Set::npos : lower->first));
         const size_t prev = lower == model.begin() ? Map::npos : std::prev(lower)->first;
         CHECK(map.prev(idx) == prev && set.prev(idx) == prev);
         if (i % (ops / 20) == 0)
@@ -192,6 +195,22 @@ void check_stability(size_t capacity, size_t span, size_t ops)
         if (idx % 2)
             CHECK(map.erase(idx));
     }
+    // erase a range by iterator
+    const size_t from = span / 4, to = span / 2;
+    for (auto it = map.lower_bound(from); it != map.end() && it->first < to;)
+    {
+        const size_t next = map.next(it->first);
+        it = map.erase(it);
+        CHECK(it == map.lower_bound(from) && it == (next == map.npos ? map.end() : map.find(next)));
+    }
+    CHECK(map.lower_bound(from) == map.lower_bound(to));
+    for (const auto &[idx, handle] : model)
+    {
+        const bool erased = idx % 2 || (idx >= from && idx < to);
+        CHECK(map.test(idx) == !erased);
+        CHECK(erased || (&map.find(idx)->second == handle.value && *handle.value == text(idx)));
+    }
+
     size_t visited = 0;
     map.clear();
     CHECK(map.emplace(0, ""));
@@ -259,6 +278,7 @@ int main()
 
     Map empty;
     CHECK(empty.size() == 0 && empty.begin() == empty.end() && empty.first() == Map::npos);
+    CHECK(empty.lower_bound(0) == empty.end() && Map(512).lower_bound(512) == Map(512).end());
     CHECK(empty.next(0) == Map::npos && empty.prev(0) == Map::npos);
 
     check_stability(512, 512, 200000);

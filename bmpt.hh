@@ -118,6 +118,11 @@ public:
     const_iterator begin() const { return const_iterator(this, first()); }
     const_iterator end() const { return const_iterator(this, npos); }
     const_iterator find(size_t idx) const { return const_iterator(this, test(idx) ? idx : npos); }
+    // smallest member of the set that is not less than idx, idx may be >= capacity
+    const_iterator lower_bound(size_t idx) const
+    {
+        return const_iterator(this, idx < capacity_ && test(idx) ? idx : next(idx));
+    }
 
     BitmapTreeSet() = default;
     BitmapTreeSet(size_t capacity) : capacity_(capacity)
@@ -498,6 +503,9 @@ public:
     const_iterator end() const { return const_iterator(this, index_.end()); }
     iterator find(size_t idx) { return iterator(this, index_.find(idx)); }
     const_iterator find(size_t idx) const { return const_iterator(this, index_.find(idx)); }
+    // first element with a key that is not less than idx, idx may be >= capacity
+    iterator lower_bound(size_t idx) { return iterator(this, index_.lower_bound(idx)); }
+    const_iterator lower_bound(size_t idx) const { return const_iterator(this, index_.lower_bound(idx)); }
 
     BitmapTree() = default;
     BitmapTree(size_t capacity) : index_(capacity), storage(capacity / CHUNK_SIZE) {}
@@ -552,6 +560,14 @@ public:
             return true;
         }
         return false;
+    }
+    // returns the iterator to the element after the erased one
+    iterator erase(iterator pos)
+    {
+        const size_t idx = pos->first;
+        ++pos;
+        erase(idx);
+        return pos;
     }
     bool test(size_t idx) const
     {
