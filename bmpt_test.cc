@@ -1,0 +1,200 @@
+// Randomized test of BitmapTree and BitmapTreeSet against std::map
+// g++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined bmpt_test.cc -o bmpt_test && ./bmpt_test
+
+#include "bmpt.hh"
+
+#include <cstdint>
+#include <cstdio>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <random>
+
+#define CHECK(cond)                                                     \
+    do                                                                  \
+    {                                                                   \
+        if (!(cond))                                                    \
+        {                                                               \
+            std::printf("%s:%d: failed: %s\n", __FILE__, __LINE__, #cond); \
+            std::exit(1);                                               \
+        }                                                               \
+    } while (0)
+
+using Map = BitmapTree<uint64_t>;
+using Set = BitmapTreeSet;
+using Model = std::map<size_t, uint64_t>;
+
+static_assert(std::forward_iterator<Set::const_iterator>);
+static_assert(std::is_nothrow_move_constructible_v<Map> && std::is_nothrow_move_constructible_v<Set>);
+static_assert(std::is_convertible_v<decltype(*std::declval<Map::const_iterator>()), std::pair<size_t, uint64_t>>);
+
+void check_equal(const Map &map, const Set &set, const Model &model)
+{
+    CHECK(map.size() == model.size() && set.size() == model.size());
+    CHECK(map.first() == (model.empty() ? Map::npos : model.begin()->first));
+    CHECK(set.first() == map.first());
+    auto map_it = map.begin();
+    auto set_it = set.begin();
+    for (const auto &[idx, value] : model)
+    {
+        CHECK(map_it != map.end() && set_it != set.end());
+        CHECK(map_it->first == idx && map_it->second == value);
+        CHECK(*set_it == idx);
+        ++map_it;
+        set_it++;
+    }
+    CHECK(map_it == map.end() && set_it == set.end());
+}
+
+// random operations on keys in [capacity - span, capacity)
+void fuzz(size_t capacity, size_t span, size_t ops)
+{
+    std::mt19937_64 rnd(capacity ^ span);
+    Map map(capacity);
+    Set set(capacity);
+    Model model;
+    for (size_t i = 0; i < ops; ++i)
+    {
+        size_t idx = capacity - span + rnd() % span;
+        if (rnd() % 4 == 0) // chunk boundaries
+            idx = idx - idx % Map::CHUNK_SIZE + (rnd() % 2 ? Map::CHUNK_SIZE - 1 : 0);
+        const uint64_t value = rnd();
+        const bool growing = i * 6 / ops % 2 == 0;
+        const size_t op = rnd() % 10;
+        if (op < (growing ? 5 : 2))
+        {
+            const bool inserted = model.emplace(idx, value).second;
+            CHECK(map.insert(idx, value) == inserted);
+            CHECK(set.set(idx) == inserted);
+        }
+        else if (op < 7)
+        {
+            const bool erased = model.erase(idx);
+            CHECK(map.erase(idx) == erased);
+            CHECK(set.unset(idx) == erased);
+        }
+        else if (op < 8)
+        {
+            const auto it = model.find(idx);
+            if (it != model.end())
+                it->second = value;
+            CHECK(map.set(idx, value) == (it != model.end()));
+        }
+
+        const auto it = model.find(idx);
+        uint64_t found = 0;
+        CHECK(map.get(idx, found) == (it != model.end()));
+        CHECK(it == model.end() || found == it->second);
+        CHECK(set.test(idx) == (it != model.end()));
+        const auto upper = model.upper_bound(idx);
+        const size_t next = upper == model.end() ? Map::npos : upper->first;
+        CHECK(map.next(idx) == next && set.next(idx) == next);
+        const auto lower = model.lower_bound(idx);
+        const size_t prev = lower == model.begin() ? Map::npos : std::prev(lower)->first;
+        CHECK(map.prev(idx) == prev && set.prev(idx) == prev);
+        if (i % (ops / 20) == 0)
+            check_equal(map, set, model);
+    }
+    check_equal(map, set, model);
+
+    for (auto [idx, value] : map)
+        value = idx;
+    for (auto &[idx, value] : model)
+        value = idx;
+    check_equal(map, set, model);
+
+    // copies are independent, moved-from objects are empty
+    Map map_copy = map;
+    Set set_copy = set;
+    while (!model.empty())
+    {
+        const size_t idx = model.begin()->first;
+        CHECK(map_copy.erase(idx) && set_copy.unset(idx));
+        CHECK(map.test(idx) && set.test(idx));
+        model.erase(model.begin());
+    }
+    check_equal(map_copy, set_copy, model);
+    const size_t size = map.size();
+    Map map_moved = std::move(map);
+    Set set_moved = std::move(set);
+    check_equal(map, set, model);
+    CHECK(map.capacity() == 0 && map_moved.size() == size && set_moved.size() == size);
+    map = map_moved;
+    set = std::move(set_moved);
+    swap(map, map_copy);
+    CHECK(map.size() == 0 && map_copy.size() == size && set.size() == size);
+}
+
+// counts live values, so that values left behind by erase are noticed
+struct Counted
+{
+    static inline int live = 0;
+    Counted() { ++live; }
+    Counted(const Counted &) { ++live; }
+    Counted &operator=(const Counted &) = default;
+    ~Counted() { --live; }
+};
+
+int main()
+{
+    // the last four do not fill the upper levels of the tree evenly
+    for (size_t capacity : {512, 5120, 262144, 1048576, 134217728, 262656, 307200, 134218240, 200000512})
+    {
+        fuzz(capacity, capacity, 200000);
+        fuzz(capacity, capacity < 5000 ? capacity : 5000, 200000);
+        std::printf("capacity %zu ok\n", capacity);
+    }
+
+    // growing keeps the elements, clearing keeps the capacity
+    {
+        Map map;
+        Set set;
+        Model model;
+        std::mt19937_64 rnd(1);
+        for (size_t capacity : {512, 1024, 262144, 262656, 307200, 134218240})
+        {
+            map.reserve(capacity);
+            set.reserve(capacity);
+            CHECK(map.capacity() == capacity && set.capacity() == capacity);
+            check_equal(map, set, model);
+            for (size_t i = 0; i < 1000; ++i)
+            {
+                const size_t idx = i ? rnd() % capacity : capacity - 1;
+                const bool inserted = model.emplace(idx, i).second;
+                CHECK(map.insert(idx, i) == inserted && set.set(idx) == inserted);
+            }
+            check_equal(map, set, model);
+        }
+        map.reserve(512);
+        CHECK(map.capacity() == 134218240);
+        map.clear();
+        set.clear();
+        check_equal(map, set, Model());
+        CHECK(map.capacity() == 134218240 && !map.test(134218239));
+        CHECK(map.insert(300000, 1) && set.set(300000));
+        check_equal(map, set, Model{{300000, 1}});
+    }
+
+    Map empty;
+    CHECK(empty.size() == 0 && empty.begin() == empty.end() && empty.first() == Map::npos);
+    CHECK(empty.next(0) == Map::npos && empty.prev(0) == Map::npos);
+
+    BitmapTree<std::unique_ptr<int>> pointers(1024);
+    CHECK(pointers.emplace(700, std::make_unique<int>(1)));
+    CHECK(pointers.set(700, std::make_unique<int>(2)));
+    CHECK(*pointers.begin()->second == 2);
+
+    {
+        BitmapTree<Counted> counted(1024);
+        for (size_t i = 0; i < 1024; ++i)
+            CHECK(counted.insert(i, Counted()));
+        CHECK(Counted::live == 1024);
+        for (size_t i = 0; i < 1024; ++i)
+            CHECK(counted.erase(i));
+        CHECK(Counted::live == 0);
+        CHECK(counted.insert(1, Counted()) && counted.insert(1000, Counted()));
+        counted.clear();
+        CHECK(Counted::live == 0);
+    }
+    std::printf("all ok\n");
+}

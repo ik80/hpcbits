@@ -6,514 +6,143 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
-#include <vector>
-#include <unordered_map>
+#include <cstddef>
 #include <cstdlib>
-#include <cstring>
+#include <iterator>
+#include <new>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
-#include <iostream>
-
-template <typename T>
-class BitmapTree
+// allocates on Align-byte boundaries, so that a 512-bit bitmap chunk never straddles two cache lines
+template <typename T, size_t Align>
+struct AlignedAllocator
 {
-//#ifndef NDEBUG
-    friend int main(int, char *[]);
-//#endif
+    using value_type = T;
+    template <typename U>
+    struct rebind { using other = AlignedAllocator<U, Align>; };
 
-public:
-    static const size_t BMP_TREE_HEIGHT = 8;
-    static const size_t CHUNK_SIZE = 512;
-    static const size_t QWORD_BITS = 64;
-    static const size_t CHUNK_SIZE_QWORDS = CHUNK_SIZE / QWORD_BITS;
-    // count set bits in chunk
-    static size_t chunk_rank(const size_t *bm) noexcept
-    {
-        const auto pc1 = std::popcount(bm[0]);
-        const auto pc2 = std::popcount(bm[1]);
-        const auto pc3 = std::popcount(bm[2]);
-        const auto pc4 = std::popcount(bm[3]);
-        const auto pc5 = std::popcount(bm[4]);
-        const auto pc6 = std::popcount(bm[5]);
-        const auto pc7 = std::popcount(bm[6]);
-        const auto pc8 = std::popcount(bm[7]);
-        return pc1 + pc2 + pc3 + pc4 + pc5 + pc6 + pc7 + pc8;
-    }
+    AlignedAllocator() = default;
+    template <typename U>
+    AlignedAllocator(const AlignedAllocator<U, Align> &) noexcept {}
 
-    // count set bits in chunk up to including pos
-    static size_t chunk_rank(const size_t *bm, size_t pos) noexcept
+    T *allocate(size_t n)
     {
-        size_t retval = 0;
-        const size_t pos_div = pos/QWORD_BITS;
-        const size_t pos_rem = pos%QWORD_BITS;
-        switch (pos_div) 
-        {
-            case 8:
-                retval += std::popcount(bm[7]);
-            case 7:
-                retval += std::popcount(bm[6]);
-            case 6:
-                retval += std::popcount(bm[5]);
-            case 5:
-                retval += std::popcount(bm[4]);
-            case 4:
-                retval += std::popcount(bm[3]);
-            case 3:
-                retval += std::popcount(bm[2]);
-            case 2:
-                retval += std::popcount(bm[1]);
-            case 1:
-                retval += std::popcount(bm[0]);
-        }
-        if (pos_div < 8)
-            retval += std::popcount(bm[pos_div] & ((1ULL << pos_rem) - 1ULL));
+        if (n > size_t(-1) / sizeof(T))
+            throw std::bad_array_new_length();
+        return static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t(Align)));
+    }
+    void deallocate(T *p, size_t) noexcept { ::operator delete(p, std::align_val_t(Align)); }
 
-        return retval;
-
-    }
-
-    static inline void set_bit(size_t &bitmap, size_t pos)
-    {
-        bitmap |= (1ULL << pos);
-    }
-    static inline void clear_bit(size_t &bitmap, size_t pos)
-    {
-        bitmap &= ~(1ULL << pos);
-    }
-    static inline bool test_bit(size_t bitmap, size_t pos)
-    {
-        return bitmap & (1ULL << pos);
-    }
-    // checks whether bytes pointed to by memory and size are repeated size_t value val
-    inline bool memcheck(void *memory, size_t val, size_t size)
-    {
-        return (*(reinterpret_cast<size_t *>(memory)) == val) && std::memcmp(reinterpret_cast<const char *>(memory), reinterpret_cast<const char *>(memory) + sizeof(size_t), size - sizeof(size_t)) == 0;
-    }
-    inline std::vector<T> * idx_to_chunk(size_t idx) 
-    {
-        const size_t bucket_idx = idx / CHUNK_SIZE;
-        if (bucket_idx != prev_bucket_idx_)
-        {
-            prev_bucket_idx_ = bucket_idx;
-            prev_chunk_ = &storage[bucket_idx];
-        }
-        return prev_chunk_;
-    }
-    BitmapTree(){};
-    BitmapTree(size_t capacity) : capacity_(capacity)
-    {
-        if (capacity_ % CHUNK_SIZE)
-            std::abort();
-        std::memset(tree_map, 0x0, BMP_TREE_HEIGHT * sizeof(size_t *));
-        size_t counter = capacity_;
-        size_t prevCounter;
-        int levels = 0;
-        do
-        {
-            // init element bitmaps to zeroes
-            prevCounter = counter;
-            counter /= CHUNK_SIZE;
-            tree_map[levels] = new size_t[(counter ? counter : 1) * CHUNK_SIZE_QWORDS]; // bit per element
-            std::memset(tree_map[levels], 0x00, (counter ? counter : 1) * CHUNK_SIZE_QWORDS * sizeof(size_t));
-            if (!counter)
-                top_level_elements_ = prevCounter;
-            ++levels;
-        } while (counter);
-
-        tree_levels_ = levels;
-        // rearrange bitmap tree so root is at the top, easier to think about it this way
-        for (size_t i = 0; i < tree_levels_ / 2; ++i)
-        {
-            size_t *tmp = tree_map[i];
-            tree_map[i] = tree_map[tree_levels_ - i - 1];
-            tree_map[tree_levels_ - i - 1] = tmp;
-        }
-    }
-    ~BitmapTree()
-    {
-        for (size_t i = 0; i < tree_levels_; ++i)
-            delete[] tree_map[i]; // TODO: leak checks!
-    }
-    BitmapTree &operator=(const BitmapTree &other) = default; // TODO: tree_map deep copy
-    BitmapTree &operator=(BitmapTree &&other) = default;      // TODO: tree_map deep copy
-    BitmapTree(const BitmapTree &other) = default;            // TODO: tree_map deep copy
-    BitmapTree(BitmapTree &&other) = default;                 // TODO: tree_map deep copy
-    void swap(BitmapTree &other);
-
-    // clear bits tree_map upwards from lowest level as needed
-    void clear_bits(size_t idx)
-    {
-        size_t cur_level = tree_levels_ - 1;
-        // (idx - idx%CHUNK_SIZE)/QWORD_BITS is the index of the first size_t of the chunk
-        clear_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-        bool need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-        // setting the bit
-        while (need_to_go_up && cur_level)
-        {
-            --cur_level;
-            idx /= CHUNK_SIZE;
-            clear_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-            need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-        }
-    }
-    // set bits tree_map upwards from lowest level as needed
-    void set_bits(size_t idx)
-    {
-        size_t cur_level = tree_levels_ - 1;
-        // (idx - idx%CHUNK_SIZE)/QWORD_BITS is the index of the first size_t of the chunk
-        bool need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-        // setting the bit
-        set_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-        while (need_to_go_up && cur_level)
-        {
-            --cur_level;
-            idx /= CHUNK_SIZE;
-            need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-            set_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-        }
-    }
-    bool insert(size_t idx, const T &value)
-    {
-        // test
-        if (!test(idx))
-        {
-            // insert value into storage
-            std::vector<T> * chunk = idx_to_chunk(idx);
-            const size_t rank = chunk_rank(reinterpret_cast<const size_t *>(&tree_map[tree_levels_ - 1][(idx - idx % CHUNK_SIZE) / QWORD_BITS]), idx % CHUNK_SIZE);
-            chunk->insert(chunk->begin() + rank, value);
-            // set bits tree_map upwards from lowest level
-            set_bits(idx);
-            ++size_;
-            return true;
-        }
-        return false;
-    }
-    bool emplace(size_t idx, T &&value)
-    {
-        // test
-        if (!test(idx))
-        {
-            // emplace value into storage
-            std::vector<T> * chunk = idx_to_chunk(idx);
-            const size_t rank = chunk_rank(reinterpret_cast<const size_t *>(&tree_map[tree_levels_ - 1][(idx - idx % CHUNK_SIZE) / QWORD_BITS]), idx % CHUNK_SIZE);
-            chunk->emplace(chunk->begin() + rank, value);
-            // set bits tree_map upwards from lowest level
-            set_bits(idx);
-            ++size_;
-            return true;
-        }
-        return false;
-    }
-    bool set(size_t idx, const T &value)
-    {
-        // test
-        // set value into storage
-        if (test(idx))
-        {
-            std::vector<T> * chunk = idx_to_chunk(idx);
-            const size_t rank = chunk_rank(reinterpret_cast<const size_t *>(&tree_map[tree_levels_ - 1][(idx - idx % CHUNK_SIZE) / QWORD_BITS]), idx % CHUNK_SIZE);
-            (*chunk)[rank] = value;
-            return true;
-        }
-        return false;
-    }
-    bool set(size_t idx, T &&value)
-    {
-        // test
-        // emplace value into storage
-        if (test(idx))
-        {
-            std::vector<T> * chunk = idx_to_chunk(idx);
-            const size_t rank = chunk_rank(reinterpret_cast<const size_t *>(&tree_map[tree_levels_ - 1][(idx - idx % CHUNK_SIZE) / QWORD_BITS]), idx % CHUNK_SIZE);
-            ((*chunk)[rank]) = value;
-            return true;
-        }
-        return false;
-    }
-    bool erase(size_t idx)
-    {
-        // test
-        if (test(idx))
-        {
-            // erase value from storage
-            std::vector<T> * chunk = idx_to_chunk(idx);
-            const size_t rank = chunk_rank(reinterpret_cast<const size_t *>(&tree_map[tree_levels_ - 1][(idx - idx % CHUNK_SIZE) / QWORD_BITS]), idx % CHUNK_SIZE);
-            chunk->erase(chunk->begin() + rank);
-            // clear bits tree_map upwards from lowest level as needed
-            clear_bits(idx);
-            --size_;
-            return true;
-        }
-        return false;
-    }
-    bool test(size_t idx)
-    {
-        return test_bit(tree_map[tree_levels_ - 1][idx / QWORD_BITS], idx % QWORD_BITS);
-    }
-    bool get(size_t idx, T &value)
-    {
-        // test
-        // return reference to value
-        if (test(idx))
-        {
-            std::vector<T> * chunk = idx_to_chunk(idx);
-            const size_t rank = chunk_rank(reinterpret_cast<const size_t *>(&tree_map[tree_levels_ - 1][(idx - idx % CHUNK_SIZE) / QWORD_BITS]), idx % CHUNK_SIZE);
-            value = (*chunk)[rank];
-            return true;
-        }
-        return false;
-    }
-    size_t next(size_t idx)
-    {
-        constexpr size_t none = size_t(-1);
-        if (idx >= capacity_ || idx + 1 == capacity_) return none;
-
-        // Find the first set bit at or after pos in this chunk.
-        auto first = [&](size_t level, size_t pos) -> size_t {
-            size_t w = pos / QWORD_BITS;
-            size_t bits = tree_map[level][w] & (none << (pos % QWORD_BITS));
-            while (!bits) {
-                if (w % CHUNK_SIZE_QWORDS == CHUNK_SIZE_QWORDS - 1) return none;
-                bits = tree_map[level][++w];
-            }
-            return w * QWORD_BITS + std::countr_zero(bits);
-        };
-
-        size_t level = tree_levels_ - 1;
-        size_t pos = idx + 1;
-        size_t hit = first(level, pos);
-        size_t limit = capacity_;
-        while (hit == none) {
-            if (!level) return none;
-            pos = pos / CHUNK_SIZE + 1;
-            limit = (limit - 1) / CHUNK_SIZE + 1;
-            if (pos >= limit) return none;
-            hit = first(--level, pos);
-        }
-        while (level + 1 < tree_levels_)
-            hit = first(++level, hit * CHUNK_SIZE);
-        return hit;
-    }
-    size_t prev(size_t idx)
-    {
-        constexpr size_t none = size_t(-1);
-        if (!idx || idx > capacity_) return none;
-
-        // Find the last set bit at or before pos in this chunk.
-        auto last = [&](size_t level, size_t pos) -> size_t {
-            size_t w = pos / QWORD_BITS;
-            size_t bits = tree_map[level][w] &
-                          (none >> (QWORD_BITS - 1 - pos % QWORD_BITS));
-            while (!bits) {
-                if (w % CHUNK_SIZE_QWORDS == 0) return none;
-                bits = tree_map[level][--w];
-            }
-            return w * QWORD_BITS + std::bit_width(bits) - 1;
-        };
-
-        size_t level = tree_levels_ - 1;
-        size_t pos = idx - 1;
-        size_t hit = last(level, pos);
-        while (hit == none) {
-            if (!level || pos < CHUNK_SIZE) return none;
-            pos = pos / CHUNK_SIZE - 1;
-            hit = last(--level, pos);
-        }
-        while (level + 1 < tree_levels_)
-            hit = last(++level, hit * CHUNK_SIZE + CHUNK_SIZE - 1);
-        return hit;
-    }
-    T &get_next(size_t &idx)
-    {
-        // get(next(idx));
-    }
-    T &get_prev(size_t &idx)
-    {
-        // get(prev(idx));
-    }
-    void clear()
-    {
-        // clear storage
-        // clear tree_map
-    }
-    void reserve(size_t capacity)
-    {
-        // reserve storage
-        // reallocate tree_map levels accordingly
-    }
-
-    size_t size() const 
-    {
-        return size_;
-    }
-
-private:
-    // tree bit map
-    size_t *tree_map[BMP_TREE_HEIGHT] = {0}; // TODO: std::vector<std::vector<size_t>>, starts at bottom level
-    // idx/CHUNK_SIZE -> chunked element storage
-    std::unordered_map<size_t, std::vector<T>> storage;
-    size_t tree_levels_ = 0;
-    size_t capacity_ = 0;
-    size_t top_level_elements_ = 0;
-    size_t size_ = 0;
-    size_t prev_bucket_idx_ = (size_t)-1;
-    std::vector<T> * prev_chunk_ = nullptr;
-
+    template <typename U>
+    bool operator==(const AlignedAllocator<U, Align> &) const noexcept { return true; }
 };
 
-template <typename T>
-void swap(BitmapTree<T> &lhs, BitmapTree<T> &rhs)
-{
-    lhs.swap(rhs);
-}
-
+// Ordered set of integers in [0, capacity). Every idx passed in must be < capacity.
 class BitmapTreeSet
 {
-//#ifndef NDEBUG
-    friend int main(int, char *[]);
-//#endif
-
 public:
     static const size_t BMP_TREE_HEIGHT = 8;
     static const size_t CHUNK_SIZE = 512;
     static const size_t QWORD_BITS = 64;
     static const size_t CHUNK_SIZE_QWORDS = CHUNK_SIZE / QWORD_BITS;
-    // count set bits in chunk
-    static size_t chunk_rank(const size_t *bm) noexcept
-    {
-        const auto pc1 = std::popcount(bm[0]);
-        const auto pc2 = std::popcount(bm[1]);
-        const auto pc3 = std::popcount(bm[2]);
-        const auto pc4 = std::popcount(bm[3]);
-        const auto pc5 = std::popcount(bm[4]);
-        const auto pc6 = std::popcount(bm[5]);
-        const auto pc7 = std::popcount(bm[6]);
-        const auto pc8 = std::popcount(bm[7]);
-        return pc1 + pc2 + pc3 + pc4 + pc5 + pc6 + pc7 + pc8;
-    }
+    static const size_t npos = size_t(-1);
 
-    // count set bits in chunk up to including pos
-    static size_t chunk_rank(const size_t *bm, size_t pos) noexcept
+    // Forward iterator over the set bits in ascending order. Walks the leaf words directly and
+    // only goes back to the tree to skip empty chunks. Any modification of the set invalidates it.
+    class const_iterator
     {
-        size_t retval = 0;
-        const size_t pos_div = pos/QWORD_BITS;
-        const size_t pos_rem = pos%QWORD_BITS;
-        switch (pos_div) 
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = size_t;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const size_t *;
+        using reference = const size_t &;
+
+        const_iterator() = default;
+        reference operator*() const { return idx_; }
+        const_iterator &operator++()
         {
-            case 8:
-                retval += std::popcount(bm[7]);
-            case 7:
-                retval += std::popcount(bm[6]);
-            case 6:
-                retval += std::popcount(bm[5]);
-            case 5:
-                retval += std::popcount(bm[4]);
-            case 4:
-                retval += std::popcount(bm[3]);
-            case 3:
-                retval += std::popcount(bm[2]);
-            case 2:
-                retval += std::popcount(bm[1]);
-            case 1:
-                retval += std::popcount(bm[0]);
+            bits_ &= bits_ - 1;
+            size_t word = idx_ / QWORD_BITS;
+            while (!bits_)
+            {
+                if (word % CHUNK_SIZE_QWORDS == CHUNK_SIZE_QWORDS - 1)
+                {
+                    seek(set_->next(word * QWORD_BITS + QWORD_BITS - 1));
+                    return *this;
+                }
+                bits_ = set_->leaf()[++word];
+            }
+            idx_ = word * QWORD_BITS + std::countr_zero(bits_);
+            return *this;
         }
-        if (pos_div < 8)
-            retval += std::popcount(bm[pos_div] & ((1ULL << pos_rem) - 1ULL));
+        const_iterator operator++(int)
+        {
+            const_iterator retval = *this;
+            ++*this;
+            return retval;
+        }
+        bool operator==(const const_iterator &other) const { return idx_ == other.idx_; }
 
-        return retval;
+    private:
+        friend class BitmapTreeSet;
+        const_iterator(const BitmapTreeSet *set, size_t idx) : set_(set) { seek(idx); }
+        // idx is either a member of the set or npos
+        void seek(size_t idx)
+        {
+            idx_ = idx;
+            if (idx != npos)
+                bits_ = set_->leaf()[idx / QWORD_BITS] & (npos << (idx % QWORD_BITS));
+        }
 
-    }
+        const BitmapTreeSet *set_ = nullptr;
+        size_t idx_ = npos;
+        size_t bits_ = 0; // members of the current word that are >= idx_
+    };
+    using iterator = const_iterator;
 
-    static inline void set_bit(size_t &bitmap, size_t pos)
-    {
-        bitmap |= (1ULL << pos);
-    }
-    static inline void clear_bit(size_t &bitmap, size_t pos)
-    {
-        bitmap &= ~(1ULL << pos);
-    }
-    static inline bool test_bit(size_t bitmap, size_t pos)
-    {
-        return bitmap & (1ULL << pos);
-    }
-    // checks whether bytes pointed to by memory and size are repeated size_t value val
-    inline bool memcheck(void *memory, size_t val, size_t size)
-    {
-        return (*(reinterpret_cast<size_t *>(memory)) == val) && std::memcmp(reinterpret_cast<const char *>(memory), reinterpret_cast<const char *>(memory) + sizeof(size_t), size - sizeof(size_t)) == 0;
-    }
-    BitmapTreeSet(){};
+    const_iterator begin() const { return const_iterator(this, first()); }
+    const_iterator end() const { return const_iterator(this, npos); }
+
+    BitmapTreeSet() = default;
     BitmapTreeSet(size_t capacity) : capacity_(capacity)
     {
         if (capacity_ % CHUNK_SIZE)
             std::abort();
-        std::memset(tree_map, 0x0, BMP_TREE_HEIGHT * sizeof(size_t *));
-        size_t counter = capacity_;
-        size_t prevCounter;
-        int levels = 0;
+        // a bit per element at the leaf level, then a bit per chunk of the level below, up to a single root chunk
+        size_t bits = capacity_;
+        size_t chunks;
         do
         {
-            // init element bitmaps to zeroes
-            prevCounter = counter;
-            counter /= CHUNK_SIZE;
-            tree_map[levels] = new size_t[(counter ? counter : 1) * CHUNK_SIZE_QWORDS]; // bit per element
-            std::memset(tree_map[levels], 0x00, (counter ? counter : 1) * CHUNK_SIZE_QWORDS * sizeof(size_t));
-            if (!counter)
-                top_level_elements_ = prevCounter;
-            ++levels;
-        } while (counter);
+            chunks = bits ? (bits + CHUNK_SIZE - 1) / CHUNK_SIZE : 1;
+            tree_map[tree_levels_++].resize(chunks * CHUNK_SIZE_QWORDS);
+            bits = chunks;
+        } while (chunks > 1);
 
-        tree_levels_ = levels;
         // rearrange bitmap tree so root is at the top, easier to think about it this way
-        for (size_t i = 0; i < tree_levels_ / 2; ++i)
-        {
-            size_t *tmp = tree_map[i];
-            tree_map[i] = tree_map[tree_levels_ - i - 1];
-            tree_map[tree_levels_ - i - 1] = tmp;
-        }
+        std::reverse(tree_map, tree_map + tree_levels_);
     }
-    ~BitmapTreeSet()
+    BitmapTreeSet(const BitmapTreeSet &other) = default;
+    BitmapTreeSet &operator=(const BitmapTreeSet &other) = default;
+    // moved-from set is empty with zero capacity
+    BitmapTreeSet(BitmapTreeSet &&other) noexcept { swap(other); }
+    BitmapTreeSet &operator=(BitmapTreeSet &&other) noexcept
     {
-        for (size_t i = 0; i < tree_levels_; ++i)
-            delete[] tree_map[i]; // TODO: leak checks!
+        BitmapTreeSet tmp(std::move(other));
+        swap(tmp);
+        return *this;
     }
-    BitmapTreeSet &operator=(const BitmapTreeSet &other) = default; // TODO: tree_map deep copy
-    BitmapTreeSet &operator=(BitmapTreeSet &&other) = default;      // TODO: tree_map deep copy
-    BitmapTreeSet(const BitmapTreeSet &other) = default;            // TODO: tree_map deep copy
-    BitmapTreeSet(BitmapTreeSet &&other) = default;                 // TODO: tree_map deep copy
-    void swap(BitmapTreeSet &other);
+    void swap(BitmapTreeSet &other) noexcept
+    {
+        std::swap(tree_map, other.tree_map);
+        std::swap(tree_levels_, other.tree_levels_);
+        std::swap(capacity_, other.capacity_);
+        std::swap(size_, other.size_);
+    }
 
-    // clear bits tree_map upwards from lowest level as needed
-    void clear_bits(size_t idx)
-    {
-        size_t cur_level = tree_levels_ - 1;
-        // (idx - idx%CHUNK_SIZE)/QWORD_BITS is the index of the first size_t of the chunk
-        clear_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-        bool need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-        // setting the bit
-        while (need_to_go_up && cur_level)
-        {
-            --cur_level;
-            idx /= CHUNK_SIZE;
-            clear_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-            need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-        }
-    }
-    // set bits tree_map upwards from lowest level as needed
-    void set_bits(size_t idx)
-    {
-        size_t cur_level = tree_levels_ - 1;
-        // (idx - idx%CHUNK_SIZE)/QWORD_BITS is the index of the first size_t of the chunk
-        bool need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-        // setting the bit
-        set_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-        while (need_to_go_up && cur_level)
-        {
-            --cur_level;
-            idx /= CHUNK_SIZE;
-            need_to_go_up = memcheck(&tree_map[cur_level][(idx - idx % CHUNK_SIZE) / QWORD_BITS], 0, CHUNK_SIZE / __CHAR_BIT__);
-            set_bit(tree_map[cur_level][idx / QWORD_BITS], idx % QWORD_BITS);
-        }
-    }
     bool set(size_t idx)
     {
         // test
@@ -538,21 +167,37 @@ public:
         }
         return false;
     }
-    bool test(size_t idx)
+    bool test(size_t idx) const
     {
         return test_bit(tree_map[tree_levels_ - 1][idx / QWORD_BITS], idx % QWORD_BITS);
     }
-    size_t next(size_t idx)
+    // number of members of the set in the same chunk as idx that are less than idx
+    size_t rank_in_chunk(size_t idx) const
     {
-        constexpr size_t none = size_t(-1);
-        if (idx >= capacity_ || idx + 1 == capacity_) return none;
+        const size_t *bm = &leaf()[(idx - idx % CHUNK_SIZE) / QWORD_BITS];
+        const size_t pos = idx % CHUNK_SIZE;
+        size_t retval = std::popcount(bm[pos / QWORD_BITS] & ((1ULL << (pos % QWORD_BITS)) - 1ULL));
+        for (size_t i = 0; i < pos / QWORD_BITS; ++i)
+            retval += std::popcount(bm[i]);
+        return retval;
+    }
+    // smallest member of the set, npos if empty
+    size_t first() const
+    {
+        if (!capacity_) return npos;
+        return test(0) ? 0 : next(0);
+    }
+    // smallest member of the set greater than idx, npos if none
+    size_t next(size_t idx) const
+    {
+        if (idx >= capacity_ || idx + 1 == capacity_) return npos;
 
         // Find the first set bit at or after pos in this chunk.
         auto first = [&](size_t level, size_t pos) -> size_t {
             size_t w = pos / QWORD_BITS;
-            size_t bits = tree_map[level][w] & (none << (pos % QWORD_BITS));
+            size_t bits = tree_map[level][w] & (npos << (pos % QWORD_BITS));
             while (!bits) {
-                if (w % CHUNK_SIZE_QWORDS == CHUNK_SIZE_QWORDS - 1) return none;
+                if (w % CHUNK_SIZE_QWORDS == CHUNK_SIZE_QWORDS - 1) return npos;
                 bits = tree_map[level][++w];
             }
             return w * QWORD_BITS + std::countr_zero(bits);
@@ -562,29 +207,29 @@ public:
         size_t pos = idx + 1;
         size_t hit = first(level, pos);
         size_t limit = capacity_;
-        while (hit == none) {
-            if (!level) return none;
+        while (hit == npos) {
+            if (!level) return npos;
             pos = pos / CHUNK_SIZE + 1;
             limit = (limit - 1) / CHUNK_SIZE + 1;
-            if (pos >= limit) return none;
+            if (pos >= limit) return npos;
             hit = first(--level, pos);
         }
         while (level + 1 < tree_levels_)
             hit = first(++level, hit * CHUNK_SIZE);
         return hit;
     }
-    size_t prev(size_t idx)
+    // largest member of the set less than idx, npos if none
+    size_t prev(size_t idx) const
     {
-        constexpr size_t none = size_t(-1);
-        if (!idx || idx > capacity_) return none;
+        if (!idx || idx > capacity_) return npos;
 
         // Find the last set bit at or before pos in this chunk.
         auto last = [&](size_t level, size_t pos) -> size_t {
             size_t w = pos / QWORD_BITS;
             size_t bits = tree_map[level][w] &
-                          (none >> (QWORD_BITS - 1 - pos % QWORD_BITS));
+                          (npos >> (QWORD_BITS - 1 - pos % QWORD_BITS));
             while (!bits) {
-                if (w % CHUNK_SIZE_QWORDS == 0) return none;
+                if (w % CHUNK_SIZE_QWORDS == 0) return npos;
                 bits = tree_map[level][--w];
             }
             return w * QWORD_BITS + std::bit_width(bits) - 1;
@@ -593,8 +238,8 @@ public:
         size_t level = tree_levels_ - 1;
         size_t pos = idx - 1;
         size_t hit = last(level, pos);
-        while (hit == none) {
-            if (!level || pos < CHUNK_SIZE) return none;
+        while (hit == npos) {
+            if (!level || pos < CHUNK_SIZE) return npos;
             pos = pos / CHUNK_SIZE - 1;
             hit = last(--level, pos);
         }
@@ -602,35 +247,304 @@ public:
             hit = last(++level, hit * CHUNK_SIZE + CHUNK_SIZE - 1);
         return hit;
     }
+    // remove all members, capacity stays the same
     void clear()
     {
-        // clear storage
-        // clear tree_map
+        for (size_t level = 0; level < tree_levels_; ++level)
+            std::fill(tree_map[level].begin(), tree_map[level].end(), 0);
+        size_ = 0;
     }
+    // grow capacity, never shrinks. Members stay in the set, iterators are invalidated
     void reserve(size_t capacity)
     {
-        // reserve storage
-        // reallocate tree_map levels accordingly
+        if (capacity <= capacity_)
+            return;
+        BitmapTreeSet grown(capacity);
+        if (size_)
+            std::copy(tree_map[tree_levels_ - 1].begin(), tree_map[tree_levels_ - 1].end(), grown.tree_map[grown.tree_levels_ - 1].begin());
+        for (size_t level = grown.tree_levels_ - 1; level; --level)
+        {
+            for (size_t chunk = 0; chunk < grown.tree_map[level].size() / CHUNK_SIZE_QWORDS; ++chunk)
+            {
+                if (!grown.chunk_empty(level, chunk * CHUNK_SIZE))
+                    set_bit(grown.tree_map[level - 1][chunk / QWORD_BITS], chunk % QWORD_BITS);
+            }
+        }
+        grown.size_ = size_;
+        swap(grown);
     }
 
-    size_t size() const 
+    size_t size() const
     {
         return size_;
     }
+    size_t capacity() const
+    {
+        return capacity_;
+    }
 
 private:
-    // tree bit map
-    size_t *tree_map[BMP_TREE_HEIGHT] = {0}; // TODO: std::vector<std::vector<size_t>>, starts at bottom level
-    // idx/CHUNK_SIZE -> chunked element storage
+    static void set_bit(size_t &bitmap, size_t pos)
+    {
+        bitmap |= (1ULL << pos);
+    }
+    static void clear_bit(size_t &bitmap, size_t pos)
+    {
+        bitmap &= ~(1ULL << pos);
+    }
+    static bool test_bit(size_t bitmap, size_t pos)
+    {
+        return bitmap & (1ULL << pos);
+    }
+
+    const size_t *leaf() const { return tree_map[tree_levels_ - 1].data(); }
+
+    // checks whether the chunk that bit idx of the level belongs to has no bits set
+    bool chunk_empty(size_t level, size_t idx) const
+    {
+        const size_t *bm = &tree_map[level][(idx - idx % CHUNK_SIZE) / QWORD_BITS];
+        return !(bm[0] | bm[1] | bm[2] | bm[3] | bm[4] | bm[5] | bm[6] | bm[7]);
+    }
+    // set the leaf bit, and the bits above it for as long as chunks were empty
+    void set_bits(size_t idx)
+    {
+        size_t level = tree_levels_ - 1;
+        bool was_empty = chunk_empty(level, idx);
+        set_bit(tree_map[level][idx / QWORD_BITS], idx % QWORD_BITS);
+        while (was_empty && level)
+        {
+            --level;
+            idx /= CHUNK_SIZE;
+            was_empty = chunk_empty(level, idx);
+            set_bit(tree_map[level][idx / QWORD_BITS], idx % QWORD_BITS);
+        }
+    }
+    // clear the leaf bit, and the bits above it for as long as chunks become empty
+    void clear_bits(size_t idx)
+    {
+        size_t level = tree_levels_ - 1;
+        clear_bit(tree_map[level][idx / QWORD_BITS], idx % QWORD_BITS);
+        while (level && chunk_empty(level, idx))
+        {
+            --level;
+            idx /= CHUNK_SIZE;
+            clear_bit(tree_map[level][idx / QWORD_BITS], idx % QWORD_BITS);
+        }
+    }
+
+    // tree bit map, root is at 0, leaves are at tree_levels_ - 1
+    std::vector<size_t, AlignedAllocator<size_t, CHUNK_SIZE / __CHAR_BIT__>> tree_map[BMP_TREE_HEIGHT];
     size_t tree_levels_ = 0;
     size_t capacity_ = 0;
-    size_t top_level_elements_ = 0;
     size_t size_ = 0;
 };
+
+// Ordered map from integers in [0, capacity) to T. Every idx passed in must be < capacity.
+template <typename T>
+class BitmapTree
+{
+    template <bool Const>
+    class basic_iterator
+    {
+        using storage_type = std::conditional_t<Const, const std::vector<std::vector<T>>, std::vector<std::vector<T>>>;
+        using mapped_type = std::conditional_t<Const, const T, T>;
+
+    public:
+        // operator* returns a pair by value, hence only an input iterator in terms of C++17
+        using iterator_category = std::input_iterator_tag;
+        using iterator_concept = std::forward_iterator_tag;
+        using value_type = std::pair<size_t, T>;
+        using difference_type = std::ptrdiff_t;
+        using reference = std::pair<size_t, mapped_type &>;
+        struct pointer
+        {
+            reference ref;
+            reference *operator->() { return &ref; }
+        };
+
+        basic_iterator() = default;
+        reference operator*() const { return reference(*pos_, *value_); }
+        pointer operator->() const { return pointer{**this}; }
+        basic_iterator &operator++()
+        {
+            const size_t bucket_idx = *pos_ / CHUNK_SIZE;
+            ++pos_;
+            // values of a chunk are stored in the order of its bits
+            if (*pos_ / CHUNK_SIZE == bucket_idx)
+                ++value_;
+            else
+                load_chunk();
+            return *this;
+        }
+        basic_iterator operator++(int)
+        {
+            basic_iterator retval = *this;
+            ++*this;
+            return retval;
+        }
+        bool operator==(const basic_iterator &other) const { return pos_ == other.pos_; }
+
+    private:
+        friend class BitmapTree;
+        basic_iterator(storage_type *storage, BitmapTreeSet::const_iterator pos) : storage_(storage), pos_(pos) { load_chunk(); }
+        // pos_ is at the first element of a chunk or at the end
+        void load_chunk()
+        {
+            if (*pos_ != npos)
+                value_ = (*storage_)[*pos_ / CHUNK_SIZE].data();
+        }
+
+        storage_type *storage_ = nullptr;
+        BitmapTreeSet::const_iterator pos_;
+        mapped_type *value_ = nullptr;
+    };
+
+public:
+    static const size_t CHUNK_SIZE = BitmapTreeSet::CHUNK_SIZE;
+    static const size_t npos = BitmapTreeSet::npos;
+
+    // Iterate over {idx, value &} pairs in ascending order of idx. Any insert or erase invalidates iterators.
+    using iterator = basic_iterator<false>;
+    using const_iterator = basic_iterator<true>;
+
+    iterator begin() { return iterator(&storage, index_.begin()); }
+    iterator end() { return iterator(&storage, index_.end()); }
+    const_iterator begin() const { return const_iterator(&storage, index_.begin()); }
+    const_iterator end() const { return const_iterator(&storage, index_.end()); }
+
+    BitmapTree() = default;
+    BitmapTree(size_t capacity) : index_(capacity), storage(capacity / CHUNK_SIZE) {}
+    void swap(BitmapTree &other) noexcept
+    {
+        index_.swap(other.index_);
+        storage.swap(other.storage);
+    }
+
+    bool insert(size_t idx, const T &value)
+    {
+        return emplace_value(idx, value);
+    }
+    bool emplace(size_t idx, T &&value)
+    {
+        return emplace_value(idx, std::move(value));
+    }
+    bool set(size_t idx, const T &value)
+    {
+        return assign_value(idx, value);
+    }
+    bool set(size_t idx, T &&value)
+    {
+        return assign_value(idx, std::move(value));
+    }
+    bool erase(size_t idx)
+    {
+        // test
+        if (test(idx))
+        {
+            // erase value from storage, release the chunk with its last value
+            std::vector<T> &chunk = storage[idx / CHUNK_SIZE];
+            if (chunk.size() == 1)
+                std::vector<T>().swap(chunk);
+            else
+                chunk.erase(chunk.begin() + index_.rank_in_chunk(idx));
+            index_.unset(idx);
+            return true;
+        }
+        return false;
+    }
+    bool test(size_t idx) const
+    {
+        return index_.test(idx);
+    }
+    bool get(size_t idx, T &value) const
+    {
+        // test
+        // copy value out
+        if (test(idx))
+        {
+            value = storage[idx / CHUNK_SIZE][index_.rank_in_chunk(idx)];
+            return true;
+        }
+        return false;
+    }
+    size_t first() const
+    {
+        return index_.first();
+    }
+    size_t next(size_t idx) const
+    {
+        return index_.next(idx);
+    }
+    size_t prev(size_t idx) const
+    {
+        return index_.prev(idx);
+    }
+    // remove all elements and release their memory, capacity stays the same
+    void clear()
+    {
+        for (std::vector<T> &chunk : storage)
+            std::vector<T>().swap(chunk);
+        index_.clear();
+    }
+    // grow capacity, never shrinks. Elements stay in place, iterators are invalidated
+    void reserve(size_t capacity)
+    {
+        if (capacity <= index_.capacity())
+            return;
+        index_.reserve(capacity);
+        storage.resize(capacity / CHUNK_SIZE);
+    }
+
+    size_t size() const
+    {
+        return index_.size();
+    }
+    size_t capacity() const
+    {
+        return index_.capacity();
+    }
+
+private:
+    template <typename U>
+    bool emplace_value(size_t idx, U &&value)
+    {
+        // test
+        if (!test(idx))
+        {
+            // insert value into storage, then set the bits
+            std::vector<T> &chunk = storage[idx / CHUNK_SIZE];
+            chunk.emplace(chunk.begin() + index_.rank_in_chunk(idx), std::forward<U>(value));
+            index_.set(idx);
+            return true;
+        }
+        return false;
+    }
+    template <typename U>
+    bool assign_value(size_t idx, U &&value)
+    {
+        // test
+        if (test(idx))
+        {
+            storage[idx / CHUNK_SIZE][index_.rank_in_chunk(idx)] = std::forward<U>(value);
+            return true;
+        }
+        return false;
+    }
+
+    // which elements are present
+    BitmapTreeSet index_;
+    // idx/CHUNK_SIZE -> chunked element storage, memory for elements is only allocated for non-empty chunks
+    std::vector<std::vector<T>> storage;
+};
+
+template <typename T>
+void swap(BitmapTree<T> &lhs, BitmapTree<T> &rhs)
+{
+    lhs.swap(rhs);
+}
 
 // TODO: all this is supposed to be used as primary key/autoincrement value in a database table: bmpt<size_t/*unique*/, Record>, or {bmpt<size_t/*unique*/, Field1>, ... , bmpt<size_t/*unique*/, FieldN>} if columnar
 // TODO: in this case, foreign key would be bmpt<size_t/*primary key of foreign table*/, size_t/*primary key of this table> and joins would be just AND of bmpt bit structure on all levels, making it a BITMAP JOIN 
 // TODO: autoincrement value would just be found by looking any zero in bmpt bitmap structure, also in NLog512(N) time, keeping it always < size of the table
 // TODO: excessive memory usage for bitmap can be actually done using same approach as values - hashmaps to bitmap pieces on all levels of bitmap tree
-// TODO: to use thread_local cached chunks, LF hash of tid->idx is needed in the class instance
 // TODO: to get iterator stability, change storage from vector to deque + indexing/slots array
