@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <string>
 
 #define CHECK(cond)                                                     \
     do                                                                  \
@@ -135,6 +136,87 @@ struct Counted
     ~Counted() { --live; }
 };
 
+// inserts and erases must not disturb pointers and iterators to other elements
+void check_stability(size_t capacity, size_t span, size_t ops)
+{
+    struct Handle
+    {
+        std::string *value;
+        BitmapTree<std::string>::iterator map_it;
+        Set::iterator set_it;
+    };
+    std::mt19937_64 rnd(capacity ^ span);
+    BitmapTree<std::string> map(capacity);
+    Set set(capacity);
+    std::map<size_t, Handle> model;
+    const auto text = [](size_t idx) { return "value of a string that is allocated " + std::to_string(idx); };
+    for (size_t i = 0; i < ops; ++i)
+    {
+        const size_t idx = rnd() % span;
+        const bool growing = i * 4 / ops % 2 == 0;
+        if (rnd() % 10 < (growing ? 7 : 3))
+        {
+            if (map.emplace(idx, text(idx)))
+            {
+                CHECK(set.set(idx));
+                const auto it = map.find(idx);
+                model.emplace(idx, Handle{&it->second, it, set.find(idx)});
+            }
+        }
+        else if (model.erase(idx))
+            CHECK(map.erase(idx) && set.unset(idx));
+        CHECK(map.size() == model.size());
+
+        // step from an iterator that is likely to be older than its neighbours
+        const auto it = model.lower_bound(rnd() % span);
+        if (it != model.end())
+        {
+            auto map_it = it->second.map_it;
+            auto set_it = it->second.set_it;
+            CHECK(*set_it == it->first && map_it->first == it->first);
+            CHECK(&map_it->second == it->second.value && *it->second.value == text(it->first));
+            for (auto next = std::next(it); ++map_it, ++set_it, next != model.end() && rnd() % 4; ++next)
+                CHECK(*set_it == next->first && &map_it->second == next->second.value);
+        }
+    }
+    for (const auto &[idx, handle] : model)
+    {
+        CHECK(handle.map_it == map.find(idx) && &map.find(idx)->second == handle.value);
+        CHECK(*handle.value == text(idx));
+    }
+
+    // erase while iterating, then insert ahead of the iterator
+    for (auto it = map.begin(); it != map.end();)
+    {
+        const size_t idx = (it++)->first;
+        if (idx % 2)
+            CHECK(map.erase(idx));
+    }
+    size_t visited = 0;
+    map.clear();
+    CHECK(map.emplace(0, ""));
+    for (auto it = map.begin(); it != map.end(); ++it, ++visited)
+    {
+        CHECK(it->first == visited);
+        if (visited + 1 < span)
+            CHECK(map.emplace(visited + 1, ""));
+    }
+    CHECK(visited == span);
+}
+
+// a constructor that throws leaves the map as it was
+struct Throwing
+{
+    int value;
+    Throwing(int v) : value(v) {}
+    Throwing(const Throwing &other) : value(other.value)
+    {
+        if (value < 0)
+            throw value;
+    }
+    Throwing &operator=(const Throwing &) = default;
+};
+
 int main()
 {
     // the last four do not fill the upper levels of the tree evenly
@@ -178,6 +260,46 @@ int main()
     Map empty;
     CHECK(empty.size() == 0 && empty.begin() == empty.end() && empty.first() == Map::npos);
     CHECK(empty.next(0) == Map::npos && empty.prev(0) == Map::npos);
+
+    check_stability(512, 512, 200000);
+    check_stability(5120, 5120, 200000);
+    check_stability(134217728, 20000, 200000);
+
+    // erase releases what the value owns at once, although its slot stays
+    {
+        BitmapTree<std::shared_ptr<int>> owners(512);
+        const auto shared = std::make_shared<int>(1);
+        for (size_t i = 0; i < 10; ++i)
+            CHECK(owners.insert(i, shared));
+        CHECK(owners.erase(4) && shared.use_count() == 10);
+        CHECK(owners.insert(400, shared) && shared.use_count() == 11);
+        BitmapTree<std::shared_ptr<int>> copy = owners;
+        CHECK(shared.use_count() == 21 && copy.find(400)->second == shared);
+        copy.clear();
+        CHECK(shared.use_count() == 11);
+    }
+
+    BitmapTree<Throwing> throwing(512);
+    for (int i = 0; i < 100; ++i)
+    {
+        CHECK(throwing.insert(511 - i, i));
+        try
+        {
+            throwing.insert(i, -1);
+            CHECK(false);
+        }
+        catch (int)
+        {
+        }
+        CHECK(throwing.size() == size_t(i + 1) && !throwing.test(i) && throwing.begin()->second.value == i);
+    }
+
+    struct alignas(128) Aligned { size_t value; };
+    BitmapTree<Aligned> aligned(1024);
+    for (size_t i = 0; i < 1024; ++i)
+        CHECK(aligned.insert(i * 389 % 1024, Aligned{i * 389 % 1024}));
+    for (auto [idx, value] : aligned)
+        CHECK(value.value == idx && reinterpret_cast<uintptr_t>(&value) % 128 == 0);
 
     BitmapTree<std::unique_ptr<int>> pointers(1024);
     CHECK(pointers.emplace(700, std::make_unique<int>(1)));

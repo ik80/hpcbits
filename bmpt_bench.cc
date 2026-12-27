@@ -1,7 +1,7 @@
 // Benchmark of BitmapTree against JudyL, and of BitmapTreeSet against Judy1
 // g++ -std=c++20 -O3 -march=native -DNDEBUG bmpt_bench.cc -o bmpt_bench -lJudy
 // ./bmpt_bench small   about 1M elements, meant to fit in L3
-// ./bmpt_bench large   256 times that, maps only, takes up to 6 GB of memory
+// ./bmpt_bench large   256 times that, maps only, dense workloads take up to 5 GB of memory and the 1% one about 30 GB
 // needs glibc (mallinfo2) and libjudy-dev
 
 #include "bmpt.hh"

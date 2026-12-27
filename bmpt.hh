@@ -9,8 +9,10 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <deque>
 #include <cstdlib>
 #include <iterator>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -51,7 +53,8 @@ public:
     static const size_t npos = size_t(-1);
 
     // Forward iterator over the set bits in ascending order. Walks the leaf words directly and
-    // only goes back to the tree to skip empty chunks. Any modification of the set invalidates it.
+    // only goes back to the tree to skip empty chunks. Setting and unsetting other members does not
+    // invalidate it, swapping and moving the set does.
     class const_iterator
     {
     public:
@@ -65,13 +68,17 @@ public:
         reference operator*() const { return idx_; }
         const_iterator &operator++()
         {
-            bits_ &= bits_ - 1;
             size_t word = idx_ / QWORD_BITS;
+            if (version_ != set_->version_)
+                load();
+            bits_ &= bits_ - 1;
             while (!bits_)
             {
                 if (word % CHUNK_SIZE_QWORDS == CHUNK_SIZE_QWORDS - 1)
                 {
-                    seek(set_->next(word * QWORD_BITS + QWORD_BITS - 1));
+                    idx_ = set_->next(word * QWORD_BITS + QWORD_BITS - 1);
+                    if (idx_ != npos)
+                        load();
                     return *this;
                 }
                 bits_ = set_->leaf()[++word];
@@ -89,23 +96,28 @@ public:
 
     private:
         friend class BitmapTreeSet;
-        const_iterator(const BitmapTreeSet *set, size_t idx) : set_(set) { seek(idx); }
         // idx is either a member of the set or npos
-        void seek(size_t idx)
+        const_iterator(const BitmapTreeSet *set, size_t idx) : set_(set), idx_(idx)
         {
-            idx_ = idx;
-            if (idx != npos)
-                bits_ = set_->leaf()[idx / QWORD_BITS] & (npos << (idx % QWORD_BITS));
+            if (idx_ != npos)
+                load();
+        }
+        void load()
+        {
+            bits_ = set_->leaf()[idx_ / QWORD_BITS] & (npos << (idx_ % QWORD_BITS));
+            version_ = set_->version_;
         }
 
         const BitmapTreeSet *set_ = nullptr;
         size_t idx_ = npos;
-        size_t bits_ = 0; // members of the current word that are >= idx_
+        size_t bits_ = 0;    // members of the current word that are >= idx_, as of version_
+        size_t version_ = 0;
     };
     using iterator = const_iterator;
 
     const_iterator begin() const { return const_iterator(this, first()); }
     const_iterator end() const { return const_iterator(this, npos); }
+    const_iterator find(size_t idx) const { return const_iterator(this, test(idx) ? idx : npos); }
 
     BitmapTreeSet() = default;
     BitmapTreeSet(size_t capacity) : capacity_(capacity)
@@ -141,6 +153,7 @@ public:
         std::swap(tree_levels_, other.tree_levels_);
         std::swap(capacity_, other.capacity_);
         std::swap(size_, other.size_);
+        std::swap(version_, other.version_);
     }
 
     bool set(size_t idx)
@@ -151,6 +164,7 @@ public:
             // set bits tree_map upwards from lowest level
             set_bits(idx);
             ++size_;
+            ++version_;
             return true;
         }
         return false;
@@ -163,6 +177,7 @@ public:
             // clear bits tree_map upwards from lowest level as needed
             clear_bits(idx);
             --size_;
+            ++version_;
             return true;
         }
         return false;
@@ -253,8 +268,9 @@ public:
         for (size_t level = 0; level < tree_levels_; ++level)
             std::fill(tree_map[level].begin(), tree_map[level].end(), 0);
         size_ = 0;
+        ++version_;
     }
-    // grow capacity, never shrinks. Members stay in the set, iterators are invalidated
+    // grow capacity, never shrinks. Members stay in the set
     void reserve(size_t capacity)
     {
         if (capacity <= capacity_)
@@ -271,6 +287,7 @@ public:
             }
         }
         grown.size_ = size_;
+        grown.version_ = version_ + 1;
         swap(grown);
     }
 
@@ -281,6 +298,11 @@ public:
     size_t capacity() const
     {
         return capacity_;
+    }
+    // changes whenever the set does
+    size_t version() const
+    {
+        return version_;
     }
 
 private:
@@ -337,16 +359,68 @@ private:
     size_t tree_levels_ = 0;
     size_t capacity_ = 0;
     size_t size_ = 0;
+    // number of changes, tells iterators that what they remember is out of date
+    size_t version_ = 0;
+};
+
+// Values of one chunk of BitmapTree, addressed by rank. Values never move, inserting and erasing only
+// shift slots:
+//   insert 20=A, 40=B, 10=C    elements [A, B, C]    slots [2, 0, 1]
+//   erase 20                   elements [-, B, C]    slots [2, 1]       freed_slots [0]
+//   insert 30=D                elements [D, B, C]    slots [2, 0, 1]
+template <typename T>
+struct BitmapTreeChunk
+{
+    std::vector<short int> freed_slots; // indices of erased elements
+    std::vector<short int> slots;       // rank -> index of the element
+    std::deque<T> elements;             // only grows, push_back leaves references to elements valid
+
+    size_t size() const { return slots.size(); }
+    T &operator[](size_t rank) { return elements[slots[rank]]; }
+    const T &operator[](size_t rank) const { return elements[slots[rank]]; }
+
+    template <typename U>
+    void emplace(size_t rank, U &&value)
+    {
+        const bool reuse = !freed_slots.empty();
+        const short int slot = reuse ? freed_slots.back() : static_cast<short int>(elements.size());
+        slots.insert(slots.begin() + rank, slot);
+        try
+        {
+            if (reuse)
+                elements[slot] = std::forward<U>(value);
+            else
+                elements.push_back(std::forward<U>(value));
+        }
+        catch (...)
+        {
+            slots.erase(slots.begin() + rank);
+            throw;
+        }
+        if (reuse)
+            freed_slots.pop_back();
+    }
+    void erase(size_t rank)
+    {
+        const short int slot = slots[rank];
+        freed_slots.push_back(slot);
+        slots.erase(slots.begin() + rank);
+        // An element in the middle of a deque can not be destroyed. Move it out to release what it owns,
+        // the moved-from object stays until the slot is reused or the chunk is gone.
+        if constexpr (std::is_nothrow_move_constructible_v<T>)
+            [[maybe_unused]] T erased(std::move(elements[slot]));
+    }
 };
 
 // Ordered map from integers in [0, capacity) to T. Every idx passed in must be < capacity.
+// As with std::map, insert does not invalidate any iterators, pointers or references to elements,
+// and erase only invalidates those to the erased element. Iterators do not survive swap and move of the map.
 template <typename T>
 class BitmapTree
 {
     template <bool Const>
     class basic_iterator
     {
-        using storage_type = std::conditional_t<Const, const std::vector<std::vector<T>>, std::vector<std::vector<T>>>;
         using mapped_type = std::conditional_t<Const, const T, T>;
 
     public:
@@ -369,11 +443,15 @@ class BitmapTree
         {
             const size_t bucket_idx = *pos_ / CHUNK_SIZE;
             ++pos_;
-            // values of a chunk are stored in the order of its bits
-            if (*pos_ / CHUNK_SIZE == bucket_idx)
-                ++value_;
+            if (*pos_ == npos)
+                return *this;
+            if (*pos_ / CHUNK_SIZE != bucket_idx)
+                rank_ = 0;
+            else if (version_ == map_->index_.version())
+                ++rank_;
             else
-                load_chunk();
+                rank_ = map_->index_.rank_in_chunk(*pos_);
+            load();
             return *this;
         }
         basic_iterator operator++(int)
@@ -386,34 +464,57 @@ class BitmapTree
 
     private:
         friend class BitmapTree;
-        basic_iterator(storage_type *storage, BitmapTreeSet::const_iterator pos) : storage_(storage), pos_(pos) { load_chunk(); }
-        // pos_ is at the first element of a chunk or at the end
-        void load_chunk()
+        basic_iterator(const BitmapTree *map, BitmapTreeSet::const_iterator pos) : map_(map), pos_(pos)
         {
-            if (*pos_ != npos)
-                value_ = (*storage_)[*pos_ / CHUNK_SIZE].data();
+            if (*pos_ == npos)
+                return;
+            rank_ = map_->index_.rank_in_chunk(*pos_);
+            load();
+        }
+        void load()
+        {
+            value_ = &(*map_->storage[*pos_ / CHUNK_SIZE])[rank_];
+            version_ = map_->index_.version();
         }
 
-        storage_type *storage_ = nullptr;
+        const BitmapTree *map_ = nullptr;
         BitmapTreeSet::const_iterator pos_;
         mapped_type *value_ = nullptr;
+        size_t rank_ = 0;    // of the element in its chunk, as of version_
+        size_t version_ = 0;
     };
 
 public:
     static const size_t CHUNK_SIZE = BitmapTreeSet::CHUNK_SIZE;
     static const size_t npos = BitmapTreeSet::npos;
 
-    // Iterate over {idx, value &} pairs in ascending order of idx. Any insert or erase invalidates iterators.
+    // Iterate over {idx, value &} pairs in ascending order of idx
     using iterator = basic_iterator<false>;
     using const_iterator = basic_iterator<true>;
 
-    iterator begin() { return iterator(&storage, index_.begin()); }
-    iterator end() { return iterator(&storage, index_.end()); }
-    const_iterator begin() const { return const_iterator(&storage, index_.begin()); }
-    const_iterator end() const { return const_iterator(&storage, index_.end()); }
+    iterator begin() { return iterator(this, index_.begin()); }
+    iterator end() { return iterator(this, index_.end()); }
+    const_iterator begin() const { return const_iterator(this, index_.begin()); }
+    const_iterator end() const { return const_iterator(this, index_.end()); }
+    iterator find(size_t idx) { return iterator(this, index_.find(idx)); }
+    const_iterator find(size_t idx) const { return const_iterator(this, index_.find(idx)); }
 
     BitmapTree() = default;
     BitmapTree(size_t capacity) : index_(capacity), storage(capacity / CHUNK_SIZE) {}
+    BitmapTree(const BitmapTree &other) : index_(other.index_), storage(other.storage.size())
+    {
+        for (size_t i = 0; i < storage.size(); ++i)
+        {
+            if (other.storage[i])
+                storage[i] = std::make_unique<BitmapTreeChunk<T>>(*other.storage[i]);
+        }
+    }
+    BitmapTree(BitmapTree &&other) = default;
+    BitmapTree &operator=(BitmapTree other) noexcept
+    {
+        swap(other);
+        return *this;
+    }
     void swap(BitmapTree &other) noexcept
     {
         index_.swap(other.index_);
@@ -442,11 +543,11 @@ public:
         if (test(idx))
         {
             // erase value from storage, release the chunk with its last value
-            std::vector<T> &chunk = storage[idx / CHUNK_SIZE];
-            if (chunk.size() == 1)
-                std::vector<T>().swap(chunk);
+            std::unique_ptr<BitmapTreeChunk<T>> &chunk = storage[idx / CHUNK_SIZE];
+            if (chunk->size() == 1)
+                chunk.reset();
             else
-                chunk.erase(chunk.begin() + index_.rank_in_chunk(idx));
+                chunk->erase(index_.rank_in_chunk(idx));
             index_.unset(idx);
             return true;
         }
@@ -462,7 +563,7 @@ public:
         // copy value out
         if (test(idx))
         {
-            value = storage[idx / CHUNK_SIZE][index_.rank_in_chunk(idx)];
+            value = (*storage[idx / CHUNK_SIZE])[index_.rank_in_chunk(idx)];
             return true;
         }
         return false;
@@ -482,11 +583,11 @@ public:
     // remove all elements and release their memory, capacity stays the same
     void clear()
     {
-        for (std::vector<T> &chunk : storage)
-            std::vector<T>().swap(chunk);
+        for (std::unique_ptr<BitmapTreeChunk<T>> &chunk : storage)
+            chunk.reset();
         index_.clear();
     }
-    // grow capacity, never shrinks. Elements stay in place, iterators are invalidated
+    // grow capacity, never shrinks. Elements stay in place
     void reserve(size_t capacity)
     {
         if (capacity <= index_.capacity())
@@ -512,8 +613,10 @@ private:
         if (!test(idx))
         {
             // insert value into storage, then set the bits
-            std::vector<T> &chunk = storage[idx / CHUNK_SIZE];
-            chunk.emplace(chunk.begin() + index_.rank_in_chunk(idx), std::forward<U>(value));
+            std::unique_ptr<BitmapTreeChunk<T>> &chunk = storage[idx / CHUNK_SIZE];
+            if (!chunk)
+                chunk = std::make_unique<BitmapTreeChunk<T>>();
+            chunk->emplace(index_.rank_in_chunk(idx), std::forward<U>(value));
             index_.set(idx);
             return true;
         }
@@ -525,7 +628,7 @@ private:
         // test
         if (test(idx))
         {
-            storage[idx / CHUNK_SIZE][index_.rank_in_chunk(idx)] = std::forward<U>(value);
+            (*storage[idx / CHUNK_SIZE])[index_.rank_in_chunk(idx)] = std::forward<U>(value);
             return true;
         }
         return false;
@@ -533,8 +636,8 @@ private:
 
     // which elements are present
     BitmapTreeSet index_;
-    // idx/CHUNK_SIZE -> chunked element storage, memory for elements is only allocated for non-empty chunks
-    std::vector<std::vector<T>> storage;
+    // idx/CHUNK_SIZE -> chunked element storage, null for empty chunks
+    std::vector<std::unique_ptr<BitmapTreeChunk<T>>> storage;
 };
 
 template <typename T>
@@ -547,4 +650,3 @@ void swap(BitmapTree<T> &lhs, BitmapTree<T> &rhs)
 // TODO: in this case, foreign key would be bmpt<size_t/*primary key of foreign table*/, size_t/*primary key of this table> and joins would be just AND of bmpt bit structure on all levels, making it a BITMAP JOIN 
 // TODO: autoincrement value would just be found by looking any zero in bmpt bitmap structure, also in NLog512(N) time, keeping it always < size of the table
 // TODO: excessive memory usage for bitmap can be actually done using same approach as values - hashmaps to bitmap pieces on all levels of bitmap tree
-// TODO: to get iterator stability, change storage from vector to deque + indexing/slots array
