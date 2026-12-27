@@ -37,7 +37,7 @@ public:
         const auto pc6 = std::popcount(bm[5]);
         const auto pc7 = std::popcount(bm[6]);
         const auto pc8 = std::popcount(bm[7]);
-        return pc1 + pc2 + pc3 + pc4 + pc5 + pc5 + pc6 + pc7 + pc8;
+        return pc1 + pc2 + pc3 + pc4 + pc5 + pc6 + pc7 + pc8;
     }
 
     // count set bits in chunk up to including pos
@@ -389,7 +389,7 @@ public:
         const auto pc6 = std::popcount(bm[5]);
         const auto pc7 = std::popcount(bm[6]);
         const auto pc8 = std::popcount(bm[7]);
-        return pc1 + pc2 + pc3 + pc4 + pc5 + pc5 + pc6 + pc7 + pc8;
+        return pc1 + pc2 + pc3 + pc4 + pc5 + pc6 + pc7 + pc8;
     }
 
     // count set bits in chunk up to including pos
