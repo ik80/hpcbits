@@ -1,13 +1,14 @@
-// Benchmark of BitmapTree against JudyL and std::map, and of BitmapTreeSet against Judy1
-// g++ -std=c++20 -O3 -march=native -DNDEBUG bmpt_bench.cc -o bmpt_bench -lJudy
+// Benchmark of BitmapTree against JudyL, absl::btree_map and std::map, and of BitmapTreeSet against Judy1
+// g++ -std=c++20 -O3 -march=native -DNDEBUG bmpt_bench.cc -o bmpt_bench -lJudy $(pkg-config --cflags --libs absl_btree)
 // ./bmpt_bench      about 1M elements, meant to fit in L3
 // ./bmpt_bench 2    maps only, so many elements that each map takes at least 2 times the size of L3.
 //                   std::map takes 64 bytes per element, about 15 times L3 in total
-// needs glibc (mallinfo2) and libjudy-dev
+// needs glibc (mallinfo2) libjudy-dev and libabsl-dev
 
 #include "bmpt.hh"
 
 #include <Judy.h>
+#include <absl/container/btree_map.h>
 #include <malloc.h>
 #include <unistd.h>
 
@@ -56,11 +57,12 @@ struct JudyLMap
     void erase(size_t idx) { JudyLDel(&judy, idx, PJE0); }
 };
 
-struct StdMap
+// std::map and containers with the same interface
+template <typename M>
+struct StdLikeMap
 {
-    static constexpr const char *name = "std::map";
-    std::map<size_t, uint64_t> map;
-    StdMap(size_t) {}
+    M map;
+    StdLikeMap(size_t) {}
     void insert(size_t idx) { map.emplace(idx, idx); }
     size_t get(size_t idx) const { return map.find(idx)->second; }
     size_t next(size_t idx) const { auto it = map.upper_bound(idx); return it == map.end() ? size_t(-1) : it->first; }
@@ -207,7 +209,7 @@ int main(int argc, char *argv[])
         {"2% full, random", M * 64, M / 4 * 5, 1, false, 14},
     };
     struct Container { const char *name; Row (*run)(const Workload &, const std::vector<size_t> &, size_t &); };
-    std::vector<Container> containers = {{BmptMap::name, run<BmptMap>}, {JudyLMap::name, run<JudyLMap>}, {StdMap::name, run<StdMap>}};
+    std::vector<Container> containers = {{BmptMap::name, run<BmptMap>}, {JudyLMap::name, run<JudyLMap>}, {"btree_map", run<StdLikeMap<absl::btree_map<size_t, uint64_t>>>}, {"std::map", run<StdLikeMap<std::map<size_t, uint64_t>>>}};
     if (!times_l3)
     {
         containers.push_back({BmptSet::name, run<BmptSet>});
