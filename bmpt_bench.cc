@@ -1,7 +1,8 @@
-// Benchmark of BitmapTree against JudyL, and of BitmapTreeSet against Judy1
+// Benchmark of BitmapTree against JudyL and std::map, and of BitmapTreeSet against Judy1
 // g++ -std=c++20 -O3 -march=native -DNDEBUG bmpt_bench.cc -o bmpt_bench -lJudy
-// ./bmpt_bench small   about 1M elements, meant to fit in L3
-// ./bmpt_bench large   256 times that, maps only, dense workloads take up to 5 GB of memory and the 1% one about 30 GB
+// ./bmpt_bench      about 1M elements, meant to fit in L3
+// ./bmpt_bench 2    maps only, so many elements that each map takes at least 2 times the size of L3.
+//                   std::map takes 64 bytes per element, about 15 times L3 in total
 // needs glibc (mallinfo2) and libjudy-dev
 
 #include "bmpt.hh"
@@ -16,8 +17,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <cstdlib>
 #include <iterator>
+#include <map>
 #include <vector>
 
 struct BmptMap
@@ -52,6 +54,19 @@ struct JudyLMap
         return sum;
     }
     void erase(size_t idx) { JudyLDel(&judy, idx, PJE0); }
+};
+
+struct StdMap
+{
+    static constexpr const char *name = "std::map";
+    std::map<size_t, uint64_t> map;
+    StdMap(size_t) {}
+    void insert(size_t idx) { map.emplace(idx, idx); }
+    size_t get(size_t idx) const { return map.find(idx)->second; }
+    size_t next(size_t idx) const { auto it = map.upper_bound(idx); return it == map.end() ? size_t(-1) : it->first; }
+    size_t prev(size_t idx) const { auto it = map.lower_bound(idx); return it == map.begin() ? size_t(-1) : std::prev(it)->first; }
+    size_t scan() const { size_t sum = 0; for (auto &[idx, value] : map) sum += idx + value; return sum; }
+    void erase(size_t idx) { map.erase(idx); }
 };
 
 struct BmptSet
@@ -96,6 +111,7 @@ struct Workload
     size_t size;
     size_t run;      // keys come in runs of this many, runs are in random order
     bool ascending;
+    double bytes;    // per element in the most compact of the maps
 
     // i-th key to insert, all keys are different
     size_t key(size_t i) const
@@ -173,36 +189,37 @@ Row run(const Workload &workload, const std::vector<size_t> &queries, size_t &ch
 
 int main(int argc, char *argv[])
 {
-    const bool large = argc == 2 && !std::strcmp(argv[1], "large");
-    if (!large && !(argc == 2 && !std::strcmp(argv[1], "small")))
+    const double l3 = sysconf(_SC_LEVEL3_CACHE_SIZE);
+    const double times_l3 = argc > 1 ? std::atof(argv[1]) : 0;
+    if (argc > 2 || (argc == 2 && !(times_l3 > 0 && l3 > 0)))
     {
-        std::printf("usage: %s small|large\n", argv[0]);
+        std::printf("usage: %s [times L3]\n", argv[0]);
         return 1;
     }
 
-    const size_t M = large ? size_t(1) << 28 : size_t(1) << 20;
-    const size_t rounds = large ? 1 : 7;
+    constexpr size_t M = 1 << 20;
+    const size_t rounds = times_l3 ? 1 : 7;
     const Workload workloads[] = {
-        {"100% full, ascending insert", M * 2, M / 4 * 5, 1, true},
-        {"50% full, random", M * 2, M, 1, false},
-        {"7% full, runs of 4096", M * 16, M / 8 * 9, 4096, false},
-        {"6.25% full, random", M * 16, M, 1, false},
-        {"1% full, random", M * 64, M / 8 * 5, 1, false},
+        {"100% full, ascending insert", M, M, 1, true, 8.2},
+        {"50% full, random", M * 2, M, 1, false, 10.5},
+        {"7% full, runs of 4096", M * 16, M / 8 * 9, 4096, false, 9},
+        {"7% full, random", M * 16, M / 8 * 9, 1, false, 15},
+        {"2% full, random", M * 64, M / 4 * 5, 1, false, 14},
     };
     struct Container { const char *name; Row (*run)(const Workload &, const std::vector<size_t> &, size_t &); };
-    std::vector<Container> containers = {{BmptMap::name, run<BmptMap>}, {JudyLMap::name, run<JudyLMap>}};
-    if (!large)
+    std::vector<Container> containers = {{BmptMap::name, run<BmptMap>}, {JudyLMap::name, run<JudyLMap>}, {StdMap::name, run<StdMap>}};
+    if (!times_l3)
     {
         containers.push_back({BmptSet::name, run<BmptSet>});
         containers.push_back({JudySet::name, run<JudySet>});
     }
 
-    const double l3 = sysconf(_SC_LEVEL3_CACHE_SIZE);
     std::printf("L3 %.0f MiB, ns/op, median of %zu\n", l3 / (1 << 20), rounds);
     for (Workload workload : workloads)
     {
-        if (workload.ascending) // round up to a multiple of CHUNK_SIZE
-            workload.capacity = (workload.size + 511) / 512 * 512;
+        const size_t scale = std::bit_ceil(size_t(times_l3 * l3 / (workload.bytes * workload.size)) + 1);
+        workload.capacity *= scale;
+        workload.size *= scale;
 
         // keys that are present, in random order
         std::vector<size_t> queries(std::min(workload.size, size_t(1) << 23));
