@@ -69,21 +69,17 @@ public:
         const_iterator &operator++()
         {
             size_t word = idx_ / QWORD_BITS;
-            if (version_ != set_->version_)
-                load();
-            bits_ &= bits_ - 1;
-            while (!bits_)
+            size_t bits = set_->leaf()[word] & (npos << (idx_ % QWORD_BITS) << 1);
+            while (!bits)
             {
                 if (word % CHUNK_SIZE_QWORDS == CHUNK_SIZE_QWORDS - 1)
                 {
                     idx_ = set_->next(word * QWORD_BITS + QWORD_BITS - 1);
-                    if (idx_ != npos)
-                        load();
                     return *this;
                 }
-                bits_ = set_->leaf()[++word];
+                bits = set_->leaf()[++word];
             }
-            idx_ = word * QWORD_BITS + std::countr_zero(bits_);
+            idx_ = word * QWORD_BITS + std::countr_zero(bits);
             return *this;
         }
         const_iterator operator++(int)
@@ -99,19 +95,9 @@ public:
         // idx is either a member of the set or npos
         const_iterator(const BitmapTreeSet *set, size_t idx) : set_(set), idx_(idx)
         {
-            if (idx_ != npos)
-                load();
         }
-        void load()
-        {
-            bits_ = set_->leaf()[idx_ / QWORD_BITS] & (npos << (idx_ % QWORD_BITS));
-            version_ = set_->version_;
-        }
-
         const BitmapTreeSet *set_ = nullptr;
         size_t idx_ = npos;
-        size_t bits_ = 0;    // members of the current word that are >= idx_, as of version_
-        size_t version_ = 0;
     };
     using iterator = const_iterator;
 
@@ -158,7 +144,6 @@ public:
         std::swap(tree_levels_, other.tree_levels_);
         std::swap(capacity_, other.capacity_);
         std::swap(size_, other.size_);
-        std::swap(version_, other.version_);
     }
 
     bool set(size_t idx)
@@ -169,7 +154,6 @@ public:
             // set bits tree_map upwards from lowest level
             set_bits(idx);
             ++size_;
-            ++version_;
             return true;
         }
         return false;
@@ -182,7 +166,6 @@ public:
             // clear bits tree_map upwards from lowest level as needed
             clear_bits(idx);
             --size_;
-            ++version_;
             return true;
         }
         return false;
@@ -273,7 +256,6 @@ public:
         for (size_t level = 0; level < tree_levels_; ++level)
             std::fill(tree_map[level].begin(), tree_map[level].end(), 0);
         size_ = 0;
-        ++version_;
     }
     // grow capacity, never shrinks. Members stay in the set
     void reserve(size_t capacity)
@@ -292,7 +274,6 @@ public:
             }
         }
         grown.size_ = size_;
-        grown.version_ = version_ + 1;
         swap(grown);
     }
 
@@ -303,11 +284,6 @@ public:
     size_t capacity() const
     {
         return capacity_;
-    }
-    // changes whenever the set does
-    size_t version() const
-    {
-        return version_;
     }
 
 private:
@@ -363,9 +339,9 @@ private:
     std::vector<size_t, AlignedAllocator<size_t, CHUNK_SIZE / __CHAR_BIT__>> tree_map[BMP_TREE_HEIGHT];
     size_t tree_levels_ = 0;
     size_t capacity_ = 0;
-    size_t size_ = 0;
-    // number of changes, tells iterators that what they remember is out of date
-    size_t version_ = 0;
+    // Written by every set and unset. Has a cache line of its own, so that this does not slow down
+    // threads that only read the fields above.
+    alignas(CHUNK_SIZE / __CHAR_BIT__) size_t size_ = 0;
 };
 
 // Values of one chunk of BitmapTree, addressed by rank. Values never move, inserting and erasing only
@@ -452,8 +428,6 @@ class BitmapTree
                 return *this;
             if (*pos_ / CHUNK_SIZE != bucket_idx)
                 rank_ = 0;
-            else if (version_ == map_->index_.version())
-                ++rank_;
             else
                 rank_ = map_->index_.rank_in_chunk(*pos_);
             load();
@@ -479,14 +453,12 @@ class BitmapTree
         void load()
         {
             value_ = &(*map_->storage[*pos_ / CHUNK_SIZE])[rank_];
-            version_ = map_->index_.version();
         }
 
         const BitmapTree *map_ = nullptr;
         BitmapTreeSet::const_iterator pos_;
         mapped_type *value_ = nullptr;
-        size_t rank_ = 0;    // of the element in its chunk, as of version_
-        size_t version_ = 0;
+        size_t rank_ = 0; // of the element in its chunk
     };
 
 public:
